@@ -4,6 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Shot Timer ฝึกยิง</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="theme-color" content="#0d0f0e">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Shot Timer">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
@@ -252,6 +260,7 @@ document.querySelectorAll('.chips button').forEach(b=>b.onclick=()=>{const [p,a,
 $('mode').addEventListener('change',()=>{if(S.mode==='mic'&&ctx)startMic()});
 $('test').onclick=async()=>{await ensureCtx();if(ctx.state==='running'){beep(ctx.currentTime+0.05);$('test').textContent='ได้ยินไหม? กดซ้ำได้'}else{$('test').textContent='เสียงถูกบล็อก ลองอีกครั้ง'}};
 
+try{if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{})}catch(e){}
 load();syncMode();$('parv').textContent=S.par?fmt(S.par):'–';renderHist();render();
 }
 </script>
