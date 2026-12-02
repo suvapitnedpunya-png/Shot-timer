@@ -87,7 +87,7 @@ input[type=range]{width:100%;accent-color:var(--red);min-height:44px}
     <div>Split ล่าสุด<b id="split">–</b></div>
     <div>Par<b id="parv">–</b></div>
   </div>
-  <div class="meter" title="ระดับเสียง"><i id="lvl"></i><u id="thr"></u></div>
+  <div class="meter" title="ระดับเสียง"><i id="lvl"></i><u id="mark"></u></div>
 </div>
 
 <div class="btns">
@@ -111,8 +111,10 @@ input[type=range]{width:100%;accent-color:var(--red);min-height:44px}
     <label for="dmax">หน่วงก่อนบี๊บ สูงสุด (วินาที)<span class="sub">เท่ากัน = หน่วงคงที่</span></label><input id="dmax" type="number" step="0.5" min="0" value="4">
     <label for="par">Par time (วินาที)<span class="sub">0 = ไม่ใช้ · บี๊บครั้งที่ 2 เมื่อหมดเวลา</span></label><input id="par" type="number" step="0.1" min="0" value="0">
     <label for="maxs">หยุดอัตโนมัติเมื่อครบ (นัด)<span class="sub">0 = ไม่จำกัด</span></label><input id="maxs" type="number" step="1" min="0" value="0">
-    <label class="full" for="sens">ความไวไมค์ <span class="sub">เส้นแดงบนแถบ = ระดับที่นับเป็นนัด · ลดลงถ้านับเสียงอื่นผิด</span></label>
-    <input class="full" id="sens" type="range" min="5" max="95" value="55">
+    <label class="full" for="thrdb">ระดับเสียงที่นับเป็นนัด: <b id="thrv">-6.0 dB</b><span class="sub">เลื่อนไปทางขวา (เข้าใกล้ 0) = รับเฉพาะเสียงที่ดังมาก · ถ้านับเสียงปืนเลนข้างๆ ให้เลื่อนขวา · เส้นแดงบนแถบ = ระดับนี้</span></label>
+    <input class="full" id="thrdb" type="range" min="-30" max="-0.5" step="0.5" value="-6">
+    <button class="full" id="cal" type="button" style="font-size:16px;min-height:48px;background:var(--bg);color:var(--ink);border:2px solid var(--line)">ปรับอัตโนมัติ: กดแล้วยิง 1 นัดภายใน 8 วินาที</button>
+    <label for="hold">ต้องดังต่อเนื่อง (ms)<span class="sub">ตัดเสียงกระแทกสั้นๆ และเสียงไกล · 0 = ปิด</span></label><input id="hold" type="number" step="1" min="0" max="10" value="3">
     <label for="dead">กันเสียงสะท้อน (ms)<span class="sub">เวลาขั้นต่ำระหว่างนัด</span></label><input id="dead" type="number" step="10" min="20" value="90">
     <div class="full chips" aria-label="ท่าฝึกสำเร็จรูป">
       <button data-p="0,2,4,0">ฝึกอิสระ</button>
@@ -138,15 +140,17 @@ let ctx=null,micOK=false,stream=null,proc=null;
 let phase='idle',beepAt=0,ignoreUntil=0,lastShot=-1,shots=[],timers=[],raf=0,peak=0,parTimer=null;
 
 const S={get mode(){return $('mode').value},get dmin(){return +$('dmin').value||0},get dmax(){return +$('dmax').value||0},
-  get par(){return +$('par').value||0},get maxs(){return +$('maxs').value|0},get sens(){return +$('sens').value},get dead(){return (+$('dead').value||90)/1000}};
-const thrLevel=()=>1-S.sens/100; // amplitude 0..1
+  get par(){return +$('par').value||0},get maxs(){return +$('maxs').value|0},get thr(){return +$('thrdb').value},get hold(){return Math.max(0,+$('hold').value||0)/1000},get dead(){return (+$('dead').value||90)/1000}};
+const DBMIN=-50,toPct=db=>Math.max(0,Math.min(100,(db-DBMIN)/-DBMIN*100));
+let calUntil=0,calMax=-99,runStart=-1;
 
 function load(){try{const v=JSON.parse(localStorage.getItem('st-set')||'{}');for(const k in v)if($(k))$(k).value=v[k]}catch(e){}}
-function save(){try{const o={};['mode','dmin','dmax','par','maxs','sens','dead'].forEach(k=>o[k]=$(k).value);localStorage.setItem('st-set',JSON.stringify(o))}catch(e){}}
+function save(){try{const o={};['mode','dmin','dmax','par','maxs','thrdb','hold','dead'].forEach(k=>o[k]=$(k).value);localStorage.setItem('st-set',JSON.stringify(o))}catch(e){}}
 function getHist(){try{return JSON.parse(localStorage.getItem('st-hist')||'[]')}catch(e){return []}}
 function setHist(h){try{localStorage.setItem('st-hist',JSON.stringify(h.slice(0,20)))}catch(e){}}
 
 function ensureCtx(){
+  if(ctx&&(ctx.state==='closed'||ctx.state==='interrupted')){try{ctx.close()}catch(e){}ctx=null;micOK=false}
   if(!ctx){const A=window.AudioContext||window.webkitAudioContext;ctx=new A({latencyHint:'interactive'})}
   // unlock audio inside the tap itself (needed on iPhone/Safari)
   try{const b=ctx.createBuffer(1,1,22050),s=ctx.createBufferSource();s.buffer=b;s.connect(ctx.destination);s.start(0)}catch(e){}
@@ -159,32 +163,57 @@ function beep(at,dur=0.35,freq=2400){
   o.connect(g).connect(ctx.destination);o.start(at);o.stop(at+dur+.02);
 }
 
+function micAlive(){return micOK&&stream&&ctx&&ctx.state==='running'&&stream.getAudioTracks().some(t=>t.readyState==='live')}
+function stopMic(msg){
+  try{stream&&stream.getTracks().forEach(t=>t.stop())}catch(e){}
+  try{proc&&proc.disconnect()}catch(e){}
+  stream=null;proc=null;micOK=false;peak=-99;
+  if(msg)$('micst').textContent=msg;
+}
 async function startMic(){
-  if(micOK)return true;
+  if(micAlive())return true;
+  stopMic();
   try{
     stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    stream.getAudioTracks().forEach(t=>t.addEventListener('ended',()=>stopMic('ไมค์: หลุด แตะเริ่มเพื่อเปิดใหม่')));
     const src=ctx.createMediaStreamSource(stream);
-    proc=ctx.createScriptProcessor(256,1,1);
+    proc=ctx.createScriptProcessor(512,1,1);
     const mute=ctx.createGain();mute.gain.value=0;
+    let loudFrom=-1;
     proc.onaudioprocess=e=>{
-      const d=e.inputBuffer.getChannelData(0),n=d.length,sr=ctx.sampleRate,t0=ctx.currentTime-n/sr;
-      let p=0;
-      for(let i=0;i<n;i++){const a=Math.abs(d[i]);if(a>p)p=a;
-        if(phase==='run'&&a>=thrLevel()){const t=t0+i/sr;if(t>ignoreUntil&&(lastShot<0||t-lastShot>=S.dead)){addShot(t)}}}
-      if(p>peak)peak=p;
+      const d=e.inputBuffer.getChannelData(0),n=d.length,sr=ctx.sampleRate,t0=ctx.currentTime-n/sr,B=64;
+      const thr=S.thr,hold=S.hold;
+      for(let b=0;b<n;b+=B){
+        let q=0;for(let i=b;i<b+B;i++)q+=d[i]*d[i];
+        const db=10*Math.log10(q/B+1e-12),t=t0+b/sr;
+        if(db>peak)peak=db;
+        if(calUntil&&t<calUntil&&db>calMax)calMax=db;
+        if(phase!=='run'){loudFrom=-1;continue}
+        if(db>=thr){
+          if(loudFrom<0)loudFrom=t;
+          if(t+B/sr-loudFrom>=hold&&loudFrom>ignoreUntil&&(lastShot<0||loudFrom-lastShot>=S.dead)){addShot(loudFrom)}
+        }else loudFrom=-1;
+      }
     };
     src.connect(proc);proc.connect(mute).connect(ctx.destination);
     micOK=true;$('micst').textContent='ไมค์: พร้อม';$('micnote').classList.add('hide');
-    meterLoop();return true;
+    return true;
   }catch(e){
-    $('micst').textContent='ไมค์: ใช้ไม่ได้';$('micnote').classList.remove('hide');
+    stopMic('ไมค์: ใช้ไม่ได้');$('micnote').classList.remove('hide');
     $('mode').value='tap';syncMode();return false;
   }
 }
 
-function meterLoop(){cancelAnimationFrame(raf);const f=()=>{$('lvl').style.width=Math.min(100,peak*100)+'%';peak*=0.85;
-  if(phase==='run')$('time').textContent=(ctx.currentTime-beepAt).toFixed(2);raf=requestAnimationFrame(f)};f()}
-function tick(){if(micOK)return;cancelAnimationFrame(raf);const f=()=>{if(phase==='run')$('time').textContent=(ctx.currentTime-beepAt).toFixed(2);raf=requestAnimationFrame(f)};f()}
+function loop(){
+  $('lvl').style.width=(micOK?toPct(peak):0)+'%';peak-=1.5;
+  if(phase==='run'&&ctx)$('time').textContent=(ctx.currentTime-beepAt).toFixed(2);
+  if(calUntil&&ctx){const left=calUntil-ctx.currentTime;
+    if(left>0)$('cal').textContent='ฟังอยู่… ยิง 1 นัด ('+Math.ceil(left)+')';
+    else{calUntil=0;
+      if(calMax>-35){const v=Math.max(-30,Math.min(-0.5,Math.round((calMax-4)*2)/2));$('thrdb').value=v;save();syncMode();$('cal').textContent='ตั้งเป็น '+v.toFixed(1)+' dB แล้ว (เสียงที่วัดได้ '+calMax.toFixed(1)+' dB) · กดอีกครั้งเพื่อวัดใหม่'}
+      else $('cal').textContent='ไม่ได้ยินเสียงดังพอ ลองใหม่อีกครั้ง'}}
+  requestAnimationFrame(loop);
+}
 
 function addShot(t){
   lastShot=t;const rel=t-beepAt;shots.push(rel);
@@ -217,7 +246,7 @@ async function start(){
   try{navigator.wakeLock&&navigator.wakeLock.request('screen').catch(()=>{})}catch(e){}
   const lo=Math.min(S.dmin,S.dmax),hi=Math.max(S.dmin,S.dmax),delay=lo+Math.random()*(hi-lo);
   beepAt=ctx.currentTime+delay;beep(beepAt);ignoreUntil=beepAt+0.4;
-  timers.push(setTimeout(()=>{phase='run';setState('ยิง!','go');tick();render()},delay*1000));
+  timers.push(setTimeout(()=>{phase='run';setState('ยิง!','go');render()},delay*1000));
   if(S.par>0){const pAt=beepAt+S.par;beep(pAt,0.25,1600);timers.push(setTimeout(()=>{ignoreUntil=Math.max(ignoreUntil,pAt+0.3);setState('หมด Par','')},(delay+S.par)*1000-30))}
 }
 
@@ -229,7 +258,6 @@ function stop(){
   $('go').textContent='เริ่ม';$('go').classList.remove('stop');
   setState(shots.length?'จบชุด':'ยกเลิก','');
   if(!shots.length)$('time').textContent='0.00';
-  if(!micOK)cancelAnimationFrame(raf);
   render();
   if(had&&shots.length){const h=getHist();const sp=shots.map((s,i)=>i?s-shots[i-1]:null).filter(x=>x!=null);
     h.unshift({d:Date.now(),n:shots.length,f:shots[0],t:shots[shots.length-1],b:sp.length?Math.min(...sp):null,p:S.par});setHist(h);renderHist()}
@@ -250,18 +278,24 @@ function renderHist(){
   $('clr').onclick=()=>{setHist([]);renderHist()};
 }
 
-function syncMode(){$('tap').classList.toggle('on',S.mode==='tap');$('thr').style.left=(thrLevel()*100)+'%'}
+function syncMode(){$('tap').classList.toggle('on',S.mode==='tap');$('mark').style.left=toPct(S.thr)+'%';$('thrv').textContent=S.thr.toFixed(1)+' dB'}
 
 $('go').onclick=()=>{phase==='idle'?start():stop()};
 $('reset').onclick=()=>reset(false);
 $('tap').addEventListener('pointerdown',e=>{e.preventDefault();if(phase==='run'&&ctx){const t=ctx.currentTime;if(lastShot<0||t-lastShot>=0.05)addShot(t)}});
-['mode','dmin','dmax','par','maxs','sens','dead'].forEach(k=>$(k).addEventListener('input',()=>{save();syncMode();$('parv').textContent=S.par?fmt(S.par):'–'}));
+['mode','dmin','dmax','par','maxs','thrdb','hold','dead'].forEach(k=>$(k).addEventListener('input',()=>{save();syncMode();$('parv').textContent=S.par?fmt(S.par):'–'}));
 document.querySelectorAll('.chips button').forEach(b=>b.onclick=()=>{const [p,a,z,m]=b.dataset.p.split(',');$('par').value=p;$('dmin').value=a;$('dmax').value=z;$('maxs').value=m;save();$('parv').textContent=+p?fmt(+p):'–'});
-$('mode').addEventListener('change',()=>{if(S.mode==='mic'&&ctx)startMic()});
+$('mode').addEventListener('change',async()=>{if(S.mode==='mic'){await ensureCtx();startMic()}else stopMic('ไมค์: ปิด (โหมดแตะ)')});
+$('cal').onclick=async()=>{await ensureCtx();if(!(await startMic()))return;calMax=-99;calUntil=ctx.currentTime+8};
+// release mic + audio when app goes to background; reopen fresh on next tap
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden){if(phase!=='idle')stop();calUntil=0;stopMic('ไมค์: ปิด · แตะเริ่มเพื่อเปิดใหม่');try{ctx&&ctx.close()}catch(e){}ctx=null}
+});
+window.addEventListener('pageshow',e=>{if(e.persisted){stopMic('ไมค์: ปิด · แตะเริ่มเพื่อเปิดใหม่');ctx=null}});
 $('test').onclick=async()=>{await ensureCtx();if(ctx.state==='running'){beep(ctx.currentTime+0.05);$('test').textContent='ได้ยินไหม? กดซ้ำได้'}else{$('test').textContent='เสียงถูกบล็อก ลองอีกครั้ง'}};
 
 try{if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{})}catch(e){}
-load();syncMode();$('parv').textContent=S.par?fmt(S.par):'–';renderHist();render();
+load();syncMode();requestAnimationFrame(loop);$('parv').textContent=S.par?fmt(S.par):'–';renderHist();render();
 }
 </script>
 </body>
